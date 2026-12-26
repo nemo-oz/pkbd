@@ -103,10 +103,10 @@ service cloud.firestore {
     }
 
     // --- Collection: /seasons/{seasonId} ---
-    // Public non-PII competitive reference data; writes strictly limited to verified admin.
+    // Private personal dataset: strictly readable, writable, and deletable only by the verified owner.
     match /seasons/{seasonId} {
-      allow get: if isValidId(seasonId) && (resource == null || resource.data.isPublic == true);
-      allow list: if resource.data.isPublic == true;
+      allow get: if isAdmin() && isValidId(seasonId) && (resource == null || resource.data.isPublic == true);
+      allow list: if isAdmin() && resource.data.isPublic == true;
 
       allow create: if isAdmin()
         && isValidId(seasonId)
@@ -144,8 +144,8 @@ service cloud.firestore {
 
       // --- Subcollection: /seasons/{seasonId}/chunks/{chunkId} ---
       match /chunks/{chunkId} {
-        allow get: if isValidId(seasonId) && isValidId(chunkId) && (resource == null || resource.data.isPublic == true);
-        allow list: if resource.data.seasonId == seasonId && resource.data.isPublic == true;
+        allow get: if isAdmin() && isValidId(seasonId) && isValidId(chunkId) && (resource == null || resource.data.isPublic == true);
+        allow list: if isAdmin() && resource.data.seasonId == seasonId && resource.data.isPublic == true;
 
         allow create: if isAdmin()
           && isValidId(seasonId)

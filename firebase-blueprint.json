@@ -132,13 +132,13 @@
       "schema": {
         "$ref": "#/entities/SeasonMetadata"
       },
-      "description": "Publicly readable (non-PII) season metadata documents; writable and deletable only by verified administrators."
+      "description": "Private season metadata documents; readable, writable, and deletable only by the verified owner."
     },
     "/seasons/{seasonId}/chunks/{chunkId}": {
       "schema": {
         "$ref": "#/entities/SeasonChunk"
       },
-      "description": "Publicly readable (non-PII) chunked team records under a parent season; writable and deletable only by verified administrators."
+      "description": "Private chunked team records under a parent season; readable, writable, and deletable only by the verified owner."
     }
   }
 }

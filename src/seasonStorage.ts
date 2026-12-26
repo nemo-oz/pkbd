@@ -159,7 +159,7 @@ async function removeCachedSeason(docId: string): Promise<void> {
   });
 }
 
-async function clearCachedSeasons(): Promise<void> {
+export async function clearCachedSeasons(): Promise<void> {
   const database = await openCacheDB();
   if (!database) return;
   return new Promise((resolve) => {

@@ -10,6 +10,7 @@ import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/aut
 import { auth, googleProvider, isAdminUser } from './firebase';
 import {
   clearAllSeasonsFromCloud,
+  clearCachedSeasons,
   deleteSeasonFromCloud,
   fetchAllSeasonsFromCloud,
   saveSeasonToCloud,
@@ -406,10 +407,18 @@ export default function App() {
     }
   }, []);
 
-  // Load persisted seasons from Firestore on initial mount
+  // Load persisted seasons from Firestore only after verified owner signs in
   useEffect(() => {
-    loadSeasonsFromCloud();
-  }, [loadSeasonsFromCloud]);
+    if (!authReady) return;
+    if (isAdmin) {
+      loadSeasonsFromCloud();
+    } else {
+      setSeasons({});
+      setSeasonMetaMap({});
+      setLegacyLocalSeasons({});
+      setSyncStatus('idle');
+    }
+  }, [authReady, isAdmin, loadSeasonsFromCloud]);
 
   const [isUploading, setIsUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -471,8 +480,15 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     try {
-      await signOut(auth);
+      await clearCachedSeasons();
+      setSeasons({});
+      setSeasonMetaMap({});
+      setLegacyLocalSeasons({});
+      setSelectedSeasons([]);
+      setUploadNotice(null);
+      setError(null);
       setIsConfirmingClear(false);
+      await signOut(auth);
     } catch (err) {
       console.error('Sign-out failed:', err);
     }
@@ -1410,6 +1426,75 @@ export default function App() {
   }, [filteredTeams]);
 
   // --- Render ---
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="flex items-center gap-3 text-slate-500 text-sm font-semibold">
+          <RefreshCw size={18} className="animate-spin text-blue-600" />
+          <span>認証状態を確認中...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser || !isAdmin) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <motion.div
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="max-w-md w-full bg-white border border-slate-200 rounded-3xl p-8 md:p-10 shadow-sm text-center space-y-6"
+        >
+          <div className="flex items-center justify-center gap-3">
+            <div className="w-11 h-11 bg-red-600 rounded-xl flex items-center justify-center shadow-md">
+              <div className="w-5 h-5 bg-white rounded-full border-2 border-slate-900"></div>
+            </div>
+            <div className="text-left">
+              <h1 className="font-bold text-xl leading-tight tracking-tight uppercase text-slate-900">
+                PokeBuild <span className="text-blue-600">Analyst</span>
+              </h1>
+            </div>
+          </div>
+
+          {!authUser ? (
+            <>
+              <p className="text-xs md:text-sm text-slate-500 leading-relaxed">
+                このツールは個人専用です。保存済みの構築データへのアクセス・アップロードには、管理者アカウントでGoogleログインしてください。
+              </p>
+              <button
+                type="button"
+                onClick={handleSignIn}
+                className="w-full flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm py-3 px-6 rounded-xl shadow-md transition-all cursor-pointer"
+              >
+                <LogIn size={16} /> Googleでログイン
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-800 leading-relaxed font-medium">
+                現在のアカウント（<span className="font-bold break-all">{authUser.email}</span>）にはアクセス権限がありません。管理者アカウントでログインし直してください。
+              </div>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="w-full flex items-center justify-center gap-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-bold text-sm py-3 px-6 rounded-xl transition-all cursor-pointer"
+              >
+                <LogOut size={16} /> ログアウトして切り替え
+              </button>
+            </>
+          )}
+
+          {error && (
+            <p className="text-[11px] text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2 font-medium flex items-start justify-center gap-1.5 text-left">
+              <AlertCircle size={13} className="shrink-0 mt-0.5 text-red-500" />
+              <span>{error}</span>
+            </p>
+          )}
+        </motion.div>
+      </div>
+    );
+  }
 
   return (
     <div id="app-root" className="min-h-screen bg-slate-50 text-slate-900 font-sans flex flex-col md:flex-row overflow-hidden">
