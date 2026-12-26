@@ -1,0 +1,144 @@
+{
+  "entities": {
+    "SeasonMetadata": {
+      "title": "SeasonMetadata",
+      "description": "Metadata and version pointer for an uploaded Pokemon competitive season JSON dataset. Team records are stored in the chunked subcollection to stay well under the 1 MiB document size limit.",
+      "type": "object",
+      "properties": {
+        "isPublic": {
+          "type": "boolean",
+          "description": "Always true so browsers can read non-PII season metadata via rule-enforced list queries."
+        },
+        "season": {
+          "type": "string",
+          "description": "Display season identifier from the uploaded JSON (e.g., M-9, S28).",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "seasonNumber": {
+          "type": "integer",
+          "description": "Numeric season index from the uploaded JSON."
+        },
+        "rule": {
+          "type": "string",
+          "description": "Competition rule name from the uploaded JSON.",
+          "maxLength": 128
+        },
+        "teamCount": {
+          "type": "integer",
+          "description": "Total number of team records stored across chunks."
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Total number of chunk documents in the chunks subcollection."
+        },
+        "version": {
+          "type": "integer",
+          "description": "Monotonically increasing revision number incremented on every re-upload of this season."
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator who created this season record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator who last updated this season record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the season was first uploaded."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the season was last updated."
+        }
+      },
+      "required": [
+        "isPublic",
+        "season",
+        "seasonNumber",
+        "rule",
+        "teamCount",
+        "chunkCount",
+        "version",
+        "createdByUid",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SeasonChunk": {
+      "title": "SeasonChunk",
+      "description": "A bounded slice of TeamRecord objects belonging to a parent SeasonMetadata document.",
+      "type": "object",
+      "properties": {
+        "isPublic": {
+          "type": "boolean",
+          "description": "Always true so browsers can read non-PII chunk payloads via rule-enforced list queries."
+        },
+        "seasonId": {
+          "type": "string",
+          "description": "Parent season document ID matching the path parameter.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkIndex": {
+          "type": "integer",
+          "description": "Zero-based index identifying the order of this chunk."
+        },
+        "version": {
+          "type": "integer",
+          "description": "Season revision number associated with this chunk."
+        },
+        "teams": {
+          "type": "array",
+          "description": "Bounded array (max 250 items) of TeamRecord objects containing rank, rating_value, and team Pokemon entries."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator who wrote this chunk.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the chunk was last written."
+        }
+      },
+      "required": [
+        "isPublic",
+        "seasonId",
+        "chunkIndex",
+        "version",
+        "teams",
+        "updatedByUid",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/seasons/{seasonId}": {
+      "schema": {
+        "$ref": "#/entities/SeasonMetadata"
+      },
+      "description": "Publicly readable (non-PII) season metadata documents; writable and deletable only by verified administrators."
+    },
+    "/seasons/{seasonId}/chunks/{chunkId}": {
+      "schema": {
+        "$ref": "#/entities/SeasonChunk"
+      },
+      "description": "Publicly readable (non-PII) chunked team records under a parent season; writable and deletable only by verified administrators."
+    }
+  }
+}

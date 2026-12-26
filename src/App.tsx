@@ -4,8 +4,17 @@
  */
 
 import React, { useState, useMemo, useCallback, useEffect } from 'react';
-import { Upload, Search, BarChart3, Users, ChevronDown, ChevronUp, Filter, Info, FileJson, Sparkles, Cloud, Database, TrendingUp, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
+import { Upload, Search, BarChart3, Users, ChevronDown, ChevronUp, Filter, Info, FileJson, Sparkles, Cloud, Database, TrendingUp, ArrowUpDown, ArrowUp, ArrowDown, LogIn, LogOut, RefreshCw, CheckCircle2, AlertCircle } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import { auth, googleProvider, isAdminUser } from './firebase';
+import {
+  clearAllSeasonsFromCloud,
+  deleteSeasonFromCloud,
+  fetchAllSeasonsFromCloud,
+  saveSeasonToCloud,
+  SeasonCloudMeta,
+} from './seasonStorage';
 
 // --- Types ---
 
@@ -299,47 +308,20 @@ const formatPokemonNames = (names: string[]) => names.sort().join(' / ');
 // --- Components ---
 
 export default function App() {
-  const [seasons, setSeasons] = useState<Record<string, SeasonData>>(() => {
-    try {
-      const savedSeasons = localStorage.getItem('saved_seasons_data');
-      if (savedSeasons) {
-        return JSON.parse(savedSeasons);
-      }
-      // Migrate from single-season data if available
-      const savedSingle = localStorage.getItem('saved_season_data');
-      if (savedSingle) {
-        const parsed = JSON.parse(savedSingle);
-        if (parsed && parsed.teams) {
-          const seasonId = parsed.season || 'M-1';
-          const migrated = { [seasonId]: parsed };
-          localStorage.setItem('saved_seasons_data', JSON.stringify(migrated));
-          return migrated;
-        }
-      }
-      return {};
-    } catch (e) {
-      console.error('Failed to load saved seasons data', e);
-      return {};
-    }
-  });
+  const [seasons, setSeasons] = useState<Record<string, SeasonData>>({});
+  const [seasonMetaMap, setSeasonMetaMap] = useState<Record<string, SeasonCloudMeta>>({});
+  const [legacyLocalSeasons, setLegacyLocalSeasons] = useState<Record<string, SeasonData>>({});
 
   const [selectedSeasons, setSelectedSeasons] = useState<string[]>(() => {
     try {
       const lastSelected = localStorage.getItem('selected_seasons_ids');
       if (lastSelected) {
-        return JSON.parse(lastSelected);
+        const parsed = JSON.parse(lastSelected);
+        if (Array.isArray(parsed)) return parsed;
       }
-      
       const singleSelected = localStorage.getItem('selected_season_id');
       if (singleSelected) {
         return [singleSelected];
-      }
-
-      // Default to all loaded seasons
-      const savedSeasons = localStorage.getItem('saved_seasons_data');
-      if (savedSeasons) {
-        const parsed = JSON.parse(savedSeasons);
-        return Object.keys(parsed);
       }
     } catch (e) {
       console.error('Failed to set initial selected seasons', e);
@@ -347,57 +329,87 @@ export default function App() {
     return [];
   });
 
-  const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const isAdmin = useMemo(() => isAdminUser(authUser), [authUser]);
 
-  // Synchronize data with server-side on initial load
+  const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [isConfirmingClear, setIsConfirmingClear] = useState(false);
+  const [isMigrating, setIsMigrating] = useState(false);
+
+  // Track Firebase authentication state
   useEffect(() => {
-    const syncData = async () => {
-      setSyncStatus('syncing');
-      try {
-        const response = await fetch('/api/seasons');
-        const data = await response.json();
-        if (data && data.success) {
-          const serverSeasons = data.seasons || {};
-          const serverKeys = Object.keys(serverSeasons);
-          
-          if (serverKeys.length > 0) {
-            setSeasons(serverSeasons);
-            localStorage.setItem('saved_seasons_data', JSON.stringify(serverSeasons));
-            setSyncStatus('synced');
-          } else {
-            // If server has no data but local storage has, upload local data to server
-            const localSaved = localStorage.getItem('saved_seasons_data');
-            if (localSaved) {
-              const parsedLocal = JSON.parse(localSaved);
-              if (Object.keys(parsedLocal).length > 0) {
-                const uploadResponse = await fetch('/api/seasons', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ seasons: parsedLocal })
-                });
-                const uploadResult = await uploadResponse.json();
-                if (uploadResult && uploadResult.success) {
-                  setSyncStatus('synced');
-                } else {
-                  setSyncStatus('error');
-                }
-              } else {
-                setSyncStatus('synced');
-              }
-            } else {
-              setSyncStatus('synced');
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  const loadSeasonsFromCloud = useCallback(async () => {
+    setSyncStatus('syncing');
+    setError(null);
+    try {
+      const { seasons: cloudSeasons, metaBySeason } = await fetchAllSeasonsFromCloud();
+      const cloudKeys = Object.keys(cloudSeasons);
+
+      setSeasonMetaMap(metaBySeason);
+
+      if (cloudKeys.length > 0) {
+        setSeasons(cloudSeasons);
+        setLegacyLocalSeasons({});
+        setSelectedSeasons((prev) => {
+          const valid = prev.filter((k) => cloudKeys.includes(k));
+          const next = valid.length > 0 ? valid : [cloudKeys.sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }))[0]];
+          try {
+            localStorage.setItem('selected_seasons_ids', JSON.stringify(next));
+          } catch (e) {
+            console.error(e);
+          }
+          return next;
+        });
+      } else {
+        // Cloud has no data yet; keep any legacy localStorage data for one-click migration
+        let foundLegacy: Record<string, SeasonData> = {};
+        try {
+          const localSaved = localStorage.getItem('saved_seasons_data');
+          if (localSaved) {
+            const parsed = JSON.parse(localSaved);
+            if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+              foundLegacy = parsed;
             }
           }
-        } else {
-          setSyncStatus('error');
+        } catch (e) {
+          console.error('Failed to read legacy localStorage seasons', e);
         }
-      } catch (err) {
-        console.error('Error synchronizing seasons with server:', err);
-        setSyncStatus('error');
+
+        if (Object.keys(foundLegacy).length > 0) {
+          setLegacyLocalSeasons(foundLegacy);
+          setSeasons(foundLegacy);
+        } else {
+          setLegacyLocalSeasons({});
+          setSeasons({});
+          setSelectedSeasons([]);
+        }
       }
-    };
-    syncData();
+      setSyncStatus('synced');
+    } catch (err) {
+      console.error('Error loading seasons from Firestore:', err);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('Quota exceeded')) {
+        setError('クラウドDBの1日あたりの無料枠上限に達しました。翌日のリセット後に再試行してください。');
+      } else {
+        setError('クラウドからのデータ読み込みに失敗しました。');
+      }
+      setSyncStatus('error');
+    }
   }, []);
+
+  // Load persisted seasons from Firestore on initial mount
+  useEffect(() => {
+    loadSeasonsFromCloud();
+  }, [loadSeasonsFromCloud]);
 
   const [isUploading, setIsUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -444,160 +456,231 @@ export default function App() {
 
   // --- Handlers ---
 
+  const handleSignIn = useCallback(async () => {
+    setError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err: any) {
+      if (err?.code === 'auth/popup-closed-by-user' || err?.code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      console.error('Google sign-in failed:', err);
+      setError('Googleログインに失敗しました。ポップアップがブロックされていないか確認してください。');
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await signOut(auth);
+      setIsConfirmingClear(false);
+    } catch (err) {
+      console.error('Sign-out failed:', err);
+    }
+  }, []);
+
+  const handleMigrateLegacyData = useCallback(async () => {
+    const keys = Object.keys(legacyLocalSeasons);
+    if (!authUser || !isAdmin || keys.length === 0) return;
+
+    setIsMigrating(true);
+    setError(null);
+    setUploadNotice(null);
+    setSyncStatus('syncing');
+    try {
+      const savedSeasons: Record<string, SeasonData> = {};
+      const savedMetas: Record<string, SeasonCloudMeta> = {};
+
+      for (const key of keys) {
+        const raw = legacyLocalSeasons[key];
+        const res = await saveSeasonToCloud(
+          {
+            season: raw.season || key,
+            season_number: raw.season_number || 0,
+            rule: raw.rule || '',
+            teams: raw.teams || [],
+          },
+          authUser.uid
+        );
+        savedSeasons[res.seasonData.season] = res.seasonData;
+        savedMetas[res.seasonData.season] = res.meta;
+      }
+
+      setSeasons(savedSeasons);
+      setSeasonMetaMap(savedMetas);
+      setLegacyLocalSeasons({});
+      try {
+        localStorage.removeItem('saved_seasons_data');
+        localStorage.removeItem('saved_season_data');
+      } catch (e) {
+        console.error(e);
+      }
+      setSyncStatus('synced');
+      setUploadNotice(`${keys.length}シーズンをクラウドへ移行しました`);
+    } catch (err) {
+      console.error('Failed to migrate legacy data:', err);
+      setError('クラウドへの移行に失敗しました。');
+      setSyncStatus('error');
+    } finally {
+      setIsMigrating(false);
+    }
+  }, [authUser, isAdmin, legacyLocalSeasons]);
+
   const handleFileUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
+
+    if (!authUser || !isAdmin) {
+      setError('JSONのアップロード・更新には管理者アカウントでのログインが必要です。');
+      inputEl.value = '';
+      return;
+    }
 
     setIsUploading(true);
     setError(null);
+    setUploadNotice(null);
     setSyncStatus('syncing');
     const reader = new FileReader();
     reader.onload = async (event) => {
       try {
         const json = JSON.parse(event.target?.result as string);
-        if (!json.teams || !Array.isArray(json.teams)) {
+        if (!json || !Array.isArray(json.teams)) {
           throw new Error('Invalid JSON format: teams array not found');
         }
 
-        const seasonId = json.season || 'Unknown';
-        
-        // Save to server
-        const response = await fetch('/api/seasons', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ seasons: { [seasonId]: json } })
-        });
-        const data = await response.json();
-        
-        if (data && data.success) {
-          setSeasons(data.seasons);
-          try {
-            localStorage.setItem('saved_seasons_data', JSON.stringify(data.seasons));
-          } catch (storageErr) {
-            console.warn('Failed to persist to localStorage (may exceed size limits)', storageErr);
-          }
-          setSyncStatus('synced');
-        } else {
-          // Fallback if server request fails
-          setSeasons(prev => {
-            const updated = {
-              ...prev,
-              [seasonId]: json
-            };
-            try {
-              localStorage.setItem('saved_seasons_data', JSON.stringify(updated));
-            } catch (storageErr) {
-              console.warn('Failed to persist to localStorage (may exceed size limits)', storageErr);
-            }
-            return updated;
-          });
-          setSyncStatus('error');
-        }
+        const { seasonData, meta, wasUpdate } = await saveSeasonToCloud(json, authUser.uid);
+        const seasonKey = seasonData.season;
 
-        setSelectedSeasons([seasonId]);
+        setSeasons((prev) => ({
+          ...prev,
+          [seasonKey]: seasonData,
+        }));
+        setSeasonMetaMap((prev) => ({
+          ...prev,
+          [seasonKey]: meta,
+        }));
+        setLegacyLocalSeasons((prev) => {
+          if (!prev[seasonKey]) return prev;
+          const next = { ...prev };
+          delete next[seasonKey];
+          return next;
+        });
+
+        setSelectedSeasons([seasonKey]);
         try {
-          localStorage.setItem('selected_seasons_ids', JSON.stringify([seasonId]));
+          localStorage.setItem('selected_seasons_ids', JSON.stringify([seasonKey]));
         } catch (storageErr) {
           console.warn('Failed to save selected_seasons_ids', storageErr);
         }
+
+        setSyncStatus('synced');
+        setUploadNotice(
+          wasUpdate
+            ? `${seasonKey} を上書き更新しました（v${meta.version}・${seasonData.teams.length.toLocaleString()}件）`
+            : `${seasonKey} をクラウドに保存しました（${seasonData.teams.length.toLocaleString()}件）`
+        );
       } catch (err) {
-        console.error('Failed to parse JSON', err);
-        setError('JSONファイルの読み込みに失敗しました。正しい形式のファイルを選択してください。');
+        console.error('Failed to upload JSON season:', err);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('Quota exceeded')) {
+          setError('クラウドDBの1日あたりの無料枠上限に達しました。翌日のリセット後に再試行してください。');
+        } else if (msg.includes('Invalid JSON')) {
+          setError('JSONファイルの読み込みに失敗しました。teams配列を含む正しい形式のファイルを選択してください。');
+        } else {
+          setError('クラウドへの保存に失敗しました。ログイン状態やファイル形式を確認してください。');
+        }
         setSyncStatus('error');
       } finally {
         setIsUploading(false);
+        inputEl.value = '';
       }
     };
     reader.readAsText(file);
-  }, []);
+  }, [authUser, isAdmin]);
 
   const handleClearCachedData = useCallback(async () => {
-    setSyncStatus('syncing');
-    try {
-      localStorage.removeItem('saved_seasons_data');
-      localStorage.removeItem('saved_season_data');
-      localStorage.removeItem('selected_season_id');
-      localStorage.removeItem('selected_seasons_ids');
-    } catch (e) {
-      console.error('Failed to remove saved data', e);
+    if (!authUser || !isAdmin) {
+      setError('データ削除には管理者アカウントでのログインが必要です。');
+      return;
     }
-    setSeasons({});
-    setSelectedSeasons([]);
+
+    setSyncStatus('syncing');
     setError(null);
+    setUploadNotice(null);
+    setIsConfirmingClear(false);
 
     try {
-      const response = await fetch('/api/seasons/clear', { method: 'POST' });
-      const data = await response.json();
-      if (data && data.success) {
-        setSyncStatus('synced');
-      } else {
-        setSyncStatus('error');
+      await clearAllSeasonsFromCloud(Object.values(seasonMetaMap));
+      setSeasons({});
+      setSeasonMetaMap({});
+      setLegacyLocalSeasons({});
+      setSelectedSeasons([]);
+      try {
+        localStorage.removeItem('saved_seasons_data');
+        localStorage.removeItem('saved_season_data');
+        localStorage.removeItem('selected_season_id');
+        localStorage.removeItem('selected_seasons_ids');
+      } catch (e) {
+        console.error('Failed to remove saved data', e);
       }
+      setSyncStatus('synced');
+      setUploadNotice('全シーズンデータをクラウドから削除しました');
     } catch (e) {
-      console.error('Failed to clear seasons on server:', e);
+      console.error('Failed to clear seasons in cloud:', e);
+      setError('クラウドデータの削除に失敗しました。');
       setSyncStatus('error');
     }
-  }, []);
+  }, [authUser, isAdmin, seasonMetaMap]);
 
   const handleDeleteSeason = useCallback(async (seasonId: string) => {
     if (!seasonId) return;
+    if (!authUser || !isAdmin) {
+      setError('シーズン削除には管理者アカウントでのログインが必要です。');
+      return;
+    }
+
     setSyncStatus('syncing');
+    setError(null);
+    setUploadNotice(null);
 
     try {
-      const response = await fetch('/api/seasons/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ seasonId })
-      });
-      const data = await response.json();
-      if (data && data.success) {
-        setSeasons(data.seasons);
-        try {
-          localStorage.setItem('saved_seasons_data', JSON.stringify(data.seasons));
-        } catch (e) {
-          console.error('Failed to save updated seasons', e);
-        }
-        setSyncStatus('synced');
-      } else {
-        // Fallback
-        setSeasons(prev => {
-          const updated = { ...prev };
-          delete updated[seasonId];
-          try {
-            localStorage.setItem('saved_seasons_data', JSON.stringify(updated));
-          } catch (e) {
-            console.error('Failed to save updated seasons', e);
-          }
-          return updated;
-        });
-        setSyncStatus('error');
+      const knownMeta = seasonMetaMap[seasonId];
+      if (knownMeta) {
+        await deleteSeasonFromCloud(seasonId, knownMeta.docId);
       }
-    } catch (err) {
-      console.error('Failed to delete season on server:', err);
-      // Fallback
-      setSeasons(prev => {
+      setSeasons((prev) => {
         const updated = { ...prev };
         delete updated[seasonId];
+        return updated;
+      });
+      setSeasonMetaMap((prev) => {
+        const updated = { ...prev };
+        delete updated[seasonId];
+        return updated;
+      });
+      setLegacyLocalSeasons((prev) => {
+        if (!prev[seasonId]) return prev;
+        const updated = { ...prev };
+        delete updated[seasonId];
+        return updated;
+      });
+      setSelectedSeasons((prev) => {
+        const updated = prev.filter((id) => id !== seasonId);
         try {
-          localStorage.setItem('saved_seasons_data', JSON.stringify(updated));
+          localStorage.setItem('selected_seasons_ids', JSON.stringify(updated));
         } catch (e) {
-          console.error('Failed to save updated seasons', e);
+          console.error(e);
         }
         return updated;
       });
+      setSyncStatus('synced');
+      setUploadNotice(`${seasonId} をクラウドから削除しました`);
+    } catch (err) {
+      console.error('Failed to delete season in cloud:', err);
+      setError(`${seasonId} の削除に失敗しました。`);
       setSyncStatus('error');
     }
-
-    setSelectedSeasons(prev => {
-      const updated = prev.filter(id => id !== seasonId);
-      try {
-        localStorage.setItem('selected_seasons_ids', JSON.stringify(updated));
-      } catch (e) {
-        console.error(e);
-      }
-      return updated;
-    });
-  }, []);
+  }, [authUser, isAdmin, seasonMetaMap]);
 
   const handleToggleSeason = useCallback((seasonId: string) => {
     setSelectedSeasons(prev => {
@@ -1345,65 +1428,166 @@ export default function App() {
           <section>
             <div className="flex items-center justify-between mb-3">
               <label id="upload-label" htmlFor="file-upload" className="block text-[10px] font-bold uppercase tracking-widest text-slate-400">Data Source</label>
-              {hasData && (
+              {hasData && isAdmin && !isConfirmingClear && (
                 <button
-                  onClick={handleClearCachedData}
+                  type="button"
+                  onClick={() => setIsConfirmingClear(true)}
                   className="text-[10px] font-bold text-red-500 hover:text-red-600 transition-colors cursor-pointer bg-red-50 hover:bg-red-100/50 px-2.5 py-1 rounded-lg border border-red-200/40"
-                  title="キャッシュデータと表示をクリアします"
+                  title="クラウドに保存された全シーズンデータを削除します"
                 >
                   データをクリア
                 </button>
               )}
             </div>
-            <div 
-              onClick={() => document.getElementById('file-upload')?.click()}
-              className="border-2 border-dashed border-slate-200 rounded-xl p-5 text-center hover:border-blue-400 transition-colors cursor-pointer bg-slate-50 group"
-            >
-              <Upload size={20} className="mx-auto text-slate-400 group-hover:text-blue-500 mb-2 transition-colors" />
-              <p className="text-xs text-slate-500 font-medium">{isUploading ? '処理中...' : 'JSONをアップデート'}</p>
-              <span className="text-[10px] text-blue-500 font-medium mt-1 inline-block">Click to upload</span>
-              <input 
-                id="file-upload" 
-                type="file" 
-                accept=".json" 
-                onChange={handleFileUpload} 
-                className="hidden" 
-              />
-            </div>
-            {error && <p className="mt-2 text-[10px] text-red-500 leading-relaxed font-medium">{error}</p>}
-            
-            {/* Server Sync Status Indicator */}
+
+            {isConfirmingClear && isAdmin && (
+              <div className="mb-3 p-2.5 rounded-xl bg-red-50 border border-red-200 text-[10px] space-y-2">
+                <p className="font-bold text-red-700 leading-snug">クラウドの全シーズンデータを削除しますか？</p>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleClearCachedData}
+                    className="flex-1 bg-red-600 hover:bg-red-700 text-white font-bold py-1.5 rounded-lg cursor-pointer transition-colors"
+                  >
+                    削除する
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsConfirmingClear(false)}
+                    className="flex-1 bg-white hover:bg-slate-50 text-slate-600 border border-slate-200 font-bold py-1.5 rounded-lg cursor-pointer transition-colors"
+                  >
+                    キャンセル
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Upload dropzone (admin uploads overwrite matching season in cloud) */}
+            {isAdmin ? (
+              <div
+                onClick={() => !isUploading && document.getElementById('file-upload')?.click()}
+                className={`border-2 border-dashed border-slate-200 rounded-xl p-5 text-center transition-colors bg-slate-50 group ${
+                  isUploading ? 'opacity-60 cursor-wait' : 'hover:border-blue-400 cursor-pointer'
+                }`}
+              >
+                <Upload size={20} className="mx-auto text-slate-400 group-hover:text-blue-500 mb-2 transition-colors" />
+                <p className="text-xs text-slate-600 font-semibold">{isUploading ? 'クラウド保存中...' : 'JSONをアップロード / 更新'}</p>
+                <span className="text-[10px] text-blue-500 font-medium mt-1 inline-block">同シーズンは該当分のみ上書き</span>
+                <input
+                  id="file-upload"
+                  type="file"
+                  accept=".json"
+                  onChange={handleFileUpload}
+                  className="hidden"
+                />
+              </div>
+            ) : (
+              <div className="border border-slate-200 rounded-xl p-4 bg-slate-50 space-y-2.5">
+                <p className="text-[11px] text-slate-600 font-medium leading-relaxed">
+                  {authUser
+                    ? 'このアカウントは閲覧専用です。JSONの追加・更新には管理者アカウントでログインしてください。'
+                    : '保存済みデータはどの端末からでも閲覧できます。アップロード・更新には管理者ログインが必要です。'}
+                </p>
+                {authReady && !authUser && (
+                  <button
+                    type="button"
+                    onClick={handleSignIn}
+                    className="w-full flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold py-2 px-3 rounded-lg transition-colors cursor-pointer"
+                  >
+                    <LogIn size={13} /> 管理者ログイン（Google）
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* One-click migration if cloud is empty and browser has legacy local data */}
+            {isAdmin && Object.keys(legacyLocalSeasons).length > 0 && Object.keys(seasonMetaMap).length === 0 && (
+              <div className="mt-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
+                <p className="text-[10px] font-bold text-amber-800 leading-relaxed">
+                  このブラウザ内の既存データ（{Object.keys(legacyLocalSeasons).length}シーズン）をクラウドへ移行できます。
+                </p>
+                <button
+                  type="button"
+                  disabled={isMigrating}
+                  onClick={handleMigrateLegacyData}
+                  className="w-full bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-[10px] font-bold py-1.5 px-3 rounded-lg transition-colors cursor-pointer"
+                >
+                  {isMigrating ? '移行中...' : 'クラウドへ保存する'}
+                </button>
+              </div>
+            )}
+
+            {uploadNotice && (
+              <p className="mt-2 text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5 leading-relaxed font-semibold flex items-start gap-1.5">
+                <CheckCircle2 size={12} className="shrink-0 mt-0.5 text-emerald-600" />
+                <span>{uploadNotice}</span>
+              </p>
+            )}
+            {error && (
+              <p className="mt-2 text-[10px] text-red-600 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5 leading-relaxed font-medium flex items-start gap-1.5">
+                <AlertCircle size={12} className="shrink-0 mt-0.5 text-red-500" />
+                <span>{error}</span>
+              </p>
+            )}
+
+            {/* Cloud Sync Bar */}
             <div className="mt-3 flex items-center justify-between text-[10px] text-slate-400 bg-slate-50/50 border border-slate-100 p-2.5 rounded-xl font-semibold select-none">
               <span className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-slate-500">
-                <Database size={11} className="text-blue-500" /> Server Data
+                <Cloud size={11} className="text-blue-500" /> Cloud Data
               </span>
-              <span className="flex items-center gap-1">
-                {syncStatus === 'syncing' && (
-                  <>
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
-                    <span className="text-amber-600 font-bold">同期中...</span>
-                  </>
-                )}
-                {syncStatus === 'synced' && (
-                  <>
-                    <span className="w-1.5 h-1.5 rounded-full bg-green-500"></span>
-                    <span className="text-green-600 font-bold">サーバー保存中</span>
-                  </>
-                )}
-                {syncStatus === 'error' && (
-                  <>
-                    <span className="w-1.5 h-1.5 rounded-full bg-red-500"></span>
-                    <span className="text-red-500 font-bold">ローカル（オフライン）</span>
-                  </>
-                )}
-                {syncStatus === 'idle' && (
-                  <>
-                    <span className="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
-                    <span className="text-slate-500 font-bold">待機中</span>
-                  </>
-                )}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="flex items-center gap-1">
+                  {syncStatus === 'syncing' && (
+                    <>
+                      <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
+                      <span className="text-amber-600 font-bold">同期中...</span>
+                    </>
+                  )}
+                  {syncStatus === 'synced' && (
+                    <>
+                      <span className="w-1.5 h-1.5 rounded-full bg-green-500"></span>
+                      <span className="text-green-600 font-bold">同期済</span>
+                    </>
+                  )}
+                  {syncStatus === 'error' && (
+                    <>
+                      <span className="w-1.5 h-1.5 rounded-full bg-red-500"></span>
+                      <span className="text-red-500 font-bold">同期エラー</span>
+                    </>
+                  )}
+                  {syncStatus === 'idle' && (
+                    <>
+                      <span className="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
+                      <span className="text-slate-500 font-bold">待機中</span>
+                    </>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={loadSeasonsFromCloud}
+                  disabled={syncStatus === 'syncing'}
+                  title="クラウドから最新データを再取得"
+                  className="p-1 rounded hover:bg-slate-200/70 text-slate-400 hover:text-blue-600 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw size={11} className={syncStatus === 'syncing' ? 'animate-spin' : ''} />
+                </button>
+              </div>
             </div>
+
+            {authUser && (
+              <div className="mt-2 flex items-center justify-between text-[10px] text-slate-500 px-1">
+                <span className="truncate font-medium max-w-[175px]" title={authUser.email || ''}>
+                  {isAdmin ? '管理者: ' : ''}{authUser.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="flex items-center gap-1 text-slate-400 hover:text-slate-700 font-bold transition-colors cursor-pointer shrink-0"
+                >
+                  <LogOut size={11} /> ログアウト
+                </button>
+              </div>
+            )}
           </section>
 
           {Object.keys(seasons).length > 0 && (
@@ -1430,9 +1614,10 @@ export default function App() {
               </div>
               <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
                 {Object.keys(seasons)
-                  .sort((a, b) => b.localeCompare(a))
+                  .sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }))
                   .map((sKey) => {
                     const sData = seasons[sKey];
+                    const meta = seasonMetaMap[sKey];
                     const isSelected = selectedSeasons.includes(sKey);
                     return (
                       <div
@@ -1444,27 +1629,31 @@ export default function App() {
                         }`}
                         onClick={() => handleToggleSeason(sKey)}
                       >
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
                           <input
                             type="checkbox"
                             checked={isSelected}
                             readOnly
-                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500/30 w-3.5 h-3.5 cursor-pointer"
+                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500/30 w-3.5 h-3.5 cursor-pointer shrink-0"
                           />
-                          <span>シーズン: {sKey}</span>
-                          <span className="text-[10px] text-slate-400 font-mono font-normal">({sData.teams?.length || 0}件)</span>
+                          <span className="truncate">シーズン: {sKey}</span>
+                          <span className="text-[10px] text-slate-400 font-mono font-normal shrink-0">
+                            ({sData.teams?.length || 0}件{meta && meta.version > 1 ? ` · v${meta.version}` : ''})
+                          </span>
                         </div>
-                        
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleDeleteSeason(sKey);
-                          }}
-                          className="text-slate-400 hover:text-red-500 transition-colors p-1 rounded hover:bg-slate-100 cursor-pointer"
-                          title="このシーズンのデータを削除します"
-                        >
-                          ✕
-                        </button>
+
+                        {isAdmin && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteSeason(sKey);
+                            }}
+                            className="text-slate-400 hover:text-red-500 transition-colors p-1 rounded hover:bg-slate-100 cursor-pointer shrink-0"
+                            title="このシーズンのデータをクラウドから削除します"
+                          >
+                            ✕
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -1610,16 +1799,30 @@ export default function App() {
               <div className="bg-blue-50 w-20 h-20 rounded-full flex items-center justify-center mb-6">
                 <FileJson size={32} className="text-blue-500" />
               </div>
-              <h2 className="text-2xl font-bold text-slate-800 mb-2">データを読み込んでください</h2>
+              <h2 className="text-2xl font-bold text-slate-800 mb-2">
+                {syncStatus === 'syncing' ? 'データを読み込み中...' : 'データを読み込んでください'}
+              </h2>
               <p className="text-slate-500 max-w-sm mx-auto mb-8 text-sm leading-relaxed">
-                分析機能を利用するには、左側のパネルから構築データを含むJSONファイルをアップロードしてください。
+                {isAdmin
+                  ? '左側のパネルまたは下のボタンから構築データを含むJSONファイルをアップロードすると、クラウドに保存され別端末からも閲覧できます。'
+                  : 'まだクラウドにシーズンデータが保存されていません。管理者アカウントでログインするとJSONファイルをアップロードできます。'}
               </p>
-              <button 
-                onClick={() => document.getElementById('file-upload')?.click()}
-                className="bg-slate-900 hover:bg-slate-800 text-white px-8 py-3 rounded-xl font-bold text-sm shadow-xl shadow-slate-200 transition-all transform hover:-translate-y-0.5 active:scale-95"
-              >
-                ファイルを選択する
-              </button>
+              {isAdmin ? (
+                <button
+                  onClick={() => document.getElementById('file-upload')?.click()}
+                  className="bg-slate-900 hover:bg-slate-800 text-white px-8 py-3 rounded-xl font-bold text-sm shadow-xl shadow-slate-200 transition-all transform hover:-translate-y-0.5 active:scale-95 cursor-pointer"
+                >
+                  ファイルを選択する
+                </button>
+              ) : (
+                <button
+                  onClick={handleSignIn}
+                  disabled={!authReady}
+                  className="bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white px-8 py-3 rounded-xl font-bold text-sm shadow-xl shadow-slate-200 transition-all transform hover:-translate-y-0.5 active:scale-95 flex items-center gap-2 cursor-pointer"
+                >
+                  <LogIn size={16} /> 管理者ログイン（Google）
+                </button>
+              )}
             </motion.div>
           ) : selectedSeasons.length === 0 ? (
             <motion.div 

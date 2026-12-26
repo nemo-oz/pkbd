@@ -1,0 +1,183 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'yutaro.nemoto@gmail.com';
+    }
+
+    // --- Validation Blueprints ---
+    function isValidSeason(data) {
+      return data.keys().hasAll([
+          'isPublic',
+          'season',
+          'seasonNumber',
+          'rule',
+          'teamCount',
+          'chunkCount',
+          'version',
+          'createdByUid',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'isPublic',
+          'season',
+          'seasonNumber',
+          'rule',
+          'teamCount',
+          'chunkCount',
+          'version',
+          'createdByUid',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.isPublic is bool && data.isPublic == true
+        && data.season is string && data.season.size() >= 1 && data.season.size() <= 64
+        && data.seasonNumber is int && data.seasonNumber >= 0 && data.seasonNumber <= 100000
+        && data.rule is string && data.rule.size() <= 128
+        && data.teamCount is int && data.teamCount >= 0 && data.teamCount <= 100000
+        && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 1000
+        && data.version is int && data.version >= 1 && data.version <= 1000000
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 && data.createdByUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 && data.updatedByUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSeasonChunk(data, pathSeasonId) {
+      return data.keys().hasAll([
+          'isPublic',
+          'seasonId',
+          'chunkIndex',
+          'version',
+          'teams',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'isPublic',
+          'seasonId',
+          'chunkIndex',
+          'version',
+          'teams',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.isPublic is bool && data.isPublic == true
+        && data.seasonId is string && data.seasonId.size() >= 1 && data.seasonId.size() <= 128 && data.seasonId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.seasonId == pathSeasonId
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 1000
+        && data.version is int && data.version >= 1 && data.version <= 1000000
+        && data.teams is list && data.teams.size() <= 250
+        && (data.teams.size() == 0 || data.teams[0] is map)
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 && data.updatedByUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.updatedByUid == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /seasons/{seasonId} ---
+    // Public non-PII competitive reference data; writes strictly limited to verified admin.
+    match /seasons/{seasonId} {
+      allow get: if isValidId(seasonId) && (resource == null || resource.data.isPublic == true);
+      allow list: if resource.data.isPublic == true;
+
+      allow create: if isAdmin()
+        && isValidId(seasonId)
+        && isValidSeason(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().version == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(seasonId)
+        && isValidSeason(incoming())
+        && (
+          // Action: ReplaceSeasonDataset (re-uploading JSON for this season)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'season',
+              'seasonNumber',
+              'rule',
+              'teamCount',
+              'chunkCount',
+              'version',
+              'updatedByUid',
+              'updatedAt'
+            ])
+            && incoming().isPublic == existing().isPublic
+            && incoming().createdByUid == existing().createdByUid
+            && incoming().createdAt == existing().createdAt
+            && incoming().version == existing().version + 1
+            && incoming().updatedAt == request.time
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(seasonId);
+
+      // --- Subcollection: /seasons/{seasonId}/chunks/{chunkId} ---
+      match /chunks/{chunkId} {
+        allow get: if isValidId(seasonId) && isValidId(chunkId) && (resource == null || resource.data.isPublic == true);
+        allow list: if resource.data.seasonId == seasonId && resource.data.isPublic == true;
+
+        allow create: if isAdmin()
+          && isValidId(seasonId)
+          && isValidId(chunkId)
+          && isValidSeasonChunk(incoming(), seasonId)
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/seasons/$(seasonId));
+
+        allow update: if isAdmin()
+          && isValidId(seasonId)
+          && isValidId(chunkId)
+          && isValidSeasonChunk(incoming(), seasonId)
+          && (
+            // Action: ReplaceChunkPayload (overwrite chunk on season re-upload)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'version',
+                'teams',
+                'updatedByUid',
+                'updatedAt'
+              ])
+              && incoming().isPublic == existing().isPublic
+              && incoming().seasonId == existing().seasonId
+              && incoming().chunkIndex == existing().chunkIndex
+              && incoming().version >= existing().version
+              && incoming().updatedAt == request.time
+              && existsAfter(/databases/$(database)/documents/seasons/$(seasonId))
+            )
+          );
+
+        allow delete: if isAdmin() && isValidId(seasonId) && isValidId(chunkId);
+      }
+    }
+  }
+}
