@@ -1,0 +1,6 @@
+{
+  "name": "POKBUILD",
+  "description": "ランクバトルの構築データをアップロードし、メガシンカの組み合わせや3匹の選出パターンを統計分析するツールです。",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
